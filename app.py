@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import gradio as gr
+import gradio_client.utils as gradio_client_utils
 
 ROOT_DIR = Path(__file__).resolve().parent
 MELODYFLOW_DIR = ROOT_DIR / "melodyflow"
@@ -29,6 +30,33 @@ BACKENDS = [
     ("MLX patched flow (parity-first)", "mlx_patched"),
     ("MLX native flow (experimental)", "mlx_native"),
 ]
+MLX_CODEC_CHOICES = [
+    ("Torch codec (stable)", "torch"),
+    ("MLX codec (experimental)", "native"),
+]
+COMPARISON_MODES = [
+    ("Sequential (separate runs, recommended)", "sequential"),
+    ("Integrated (single run)", "integrated"),
+]
+
+
+def _patch_gradio_bool_schema_bug() -> None:
+    """Work around gradio_client bool-schema crash on additionalProperties=true."""
+    if getattr(gradio_client_utils, "_melodyflow_bool_schema_patch", False):
+        return
+
+    original = gradio_client_utils._json_schema_to_python_type
+
+    def patched(schema: Any, defs: Any = None) -> str:
+        if isinstance(schema, bool):
+            return "Any" if schema else "None"
+        return original(schema, defs)
+
+    gradio_client_utils._json_schema_to_python_type = patched
+    gradio_client_utils._melodyflow_bool_schema_patch = True
+
+
+_patch_gradio_bool_schema_bug()
 
 
 def _append_if_present(cmd: list[str], flag: str, value: Any | None) -> None:
@@ -54,7 +82,7 @@ def _summary_for_payload(
     backend: str,
     run_dir: Path,
     payload: dict[str, Any],
-    command: list[str],
+    command: list[str] | list[list[str]],
 ) -> str:
     lines = [
         f"**Backend:** `{backend}`",
@@ -80,23 +108,46 @@ def _summary_for_payload(
             f"rms={edited_stats.get('rms')} peak={edited_stats.get('peak_abs')} dtype={edited_stats.get('dtype')}"
         )
     else:
-        torch_timing = payload.get("torch_stats", {}).get("timing", {})
-        mlx_timing = payload.get("mlx_stats", {}).get("timing", {})
-        parity_audio = payload.get("parity", {}).get("final_audio", {})
-        parity_tokens = payload.get("parity", {}).get("final_tokens", {})
+        mlx_cfg = payload.get("mlx", {})
+        torch_stats = payload.get("torch_stats") or {}
+        mlx_stats = payload.get("mlx_stats") or {}
+        parity = payload.get("parity") or {}
+        torch_timing = torch_stats.get("timing", {})
+        mlx_timing = mlx_stats.get("timing", {})
+        parity_audio = parity.get("final_audio", {}) if isinstance(parity, dict) else {}
+        parity_tokens = parity.get("final_tokens", {}) if isinstance(parity, dict) else {}
+        comparison_mode = payload.get("comparison_mode", "integrated")
+        lines.append(
+            "**MLX Path:** "
+            f"impl={mlx_cfg.get('impl')} codec={mlx_cfg.get('codec')} "
+            f"prompt_mode={mlx_cfg.get('native_prompt_mode')} dtype={mlx_cfg.get('dtype')}"
+        )
+        lines.append(f"**Comparison Mode:** `{comparison_mode}`")
         lines.append(
             "**Timing:** "
             f"torch={torch_timing.get('total_elapsed_seconds')}s "
             f"mlx={mlx_timing.get('total_elapsed_seconds')}s"
         )
-        lines.append(
-            "**Parity:** "
-            f"audio_mae={parity_audio.get('mae')} "
-            f"token_mae={parity_tokens.get('mae')}"
-        )
+        if parity_audio or parity_tokens:
+            lines.append(
+                "**Parity:** "
+                f"audio_mae={parity_audio.get('mae')} "
+                f"token_mae={parity_tokens.get('mae')}"
+            )
+        ref_torch = payload.get("reference_torch")
+        if isinstance(ref_torch, dict):
+            lines.append(
+                "**Reference Torch:** "
+                f"elapsed={ref_torch.get('elapsed_seconds')}s "
+                f"run_dir={ref_torch.get('run_dir')}"
+            )
 
     lines.append("**Command:**")
-    lines.append(f"`{' '.join(command)}`")
+    if command and isinstance(command[0], list):
+        for idx, cmd in enumerate(command, start=1):
+            lines.append(f"`{idx}. {' '.join(cmd)}`")
+    else:
+        lines.append(f"`{' '.join(command)}`")
     return "\n\n".join(lines)
 
 
@@ -118,30 +169,21 @@ def run_edit_job(
     max_token_length: int,
     seed: int,
     mlx_dtype: str,
+    mlx_codec: str,
+    comparison_mode: str,
     disable_auto_trim: bool,
     allow_non_finite: bool,
     clamp_output: bool,
-) -> tuple[str | None, str | None, dict[str, Any], str | None, str, str]:
+):
     if backend not in {choice[1] for choice in BACKENDS}:
         raise gr.Error(f"Unsupported backend: {backend}")
     if variation not in VARIATIONS:
         raise gr.Error(f"Unknown variation '{variation}'")
+    if comparison_mode not in {choice[1] for choice in COMPARISON_MODES}:
+        raise gr.Error(f"Unsupported comparison mode '{comparison_mode}'")
 
-    run_root = ROOT_DIR / "runs" / "gradio_ui" / backend
-    run_root.mkdir(parents=True, exist_ok=True)
-    before_names = {p.name for p in run_root.iterdir() if p.is_dir()}
-
-    if backend == "torch":
-        script = SMOKE_TORCH_SCRIPT
-        cmd: list[str] = [sys.executable, str(script)]
-    else:
-        script = SMOKE_MLX_SCRIPT
-        cmd = [sys.executable, str(script), "--mlx-dtype", mlx_dtype]
-        mlx_impl = "patched" if backend == "mlx_patched" else "native"
-        cmd.extend(["--mlx-impl", mlx_impl])
-
-    cmd.extend(
-        [
+    def _build_common_args(out_root: Path) -> list[str]:
+        args = [
             "--model",
             model_name.strip() or DEFAULT_MODEL,
             "--device",
@@ -161,68 +203,143 @@ def run_edit_job(
             "--max-token-length",
             str(int(max_token_length)),
             "--out",
-            str(run_root),
+            str(out_root),
             "--no-progress",
         ]
-    )
+        _append_if_present(args, "--input", input_audio_path)
+        _append_if_present(args, "--prompt", prompt_override)
+        if disable_auto_trim:
+            args.append("--disable-auto-trim")
+        if allow_non_finite:
+            args.append("--allow-non-finite")
+        if clamp_output:
+            args.append("--clamp-output")
+        if enable_regularize:
+            args.extend(
+                [
+                    "--regularize-iters",
+                    str(int(regularize_iters)),
+                    "--keep-last-k-iters",
+                    str(int(keep_last_k_iters)),
+                    "--lambda-kl",
+                    str(float(lambda_kl)),
+                ]
+            )
+        else:
+            args.append("--no-regularize")
+        return args
 
-    _append_if_present(cmd, "--input", input_audio_path)
-    _append_if_present(cmd, "--prompt", prompt_override)
-
-    if disable_auto_trim:
-        cmd.append("--disable-auto-trim")
-    if allow_non_finite:
-        cmd.append("--allow-non-finite")
-    if clamp_output:
-        cmd.append("--clamp-output")
-
-    if enable_regularize:
-        cmd.extend(
-            [
-                "--regularize-iters",
-                str(int(regularize_iters)),
-                "--keep-last-k-iters",
-                str(int(keep_last_k_iters)),
-                "--lambda-kl",
-                str(float(lambda_kl)),
-            ]
+    def _run_and_collect(cmd: list[str], run_root: Path) -> tuple[Path, Path, dict[str, Any], str]:
+        run_root.mkdir(parents=True, exist_ok=True)
+        before_names = {p.name for p in run_root.iterdir() if p.is_dir()}
+        completed = subprocess.run(
+            cmd,
+            cwd=str(ROOT_DIR),
+            capture_output=True,
+            text=True,
         )
-    else:
-        cmd.append("--no-regularize")
+        logs = (
+            "[stdout]\n"
+            f"{completed.stdout}\n\n"
+            "[stderr]\n"
+            f"{completed.stderr}"
+        ).strip()
+        if completed.returncode != 0:
+            raise gr.Error(f"Command failed with code {completed.returncode}.\n\n{logs[-8000:]}")
+        run_dir = _select_run_dir(run_root, before_names)
+        stats_path = run_dir / "stats.json"
+        if not stats_path.exists():
+            raise gr.Error(f"Missing stats.json at {stats_path}")
+        payload = json.loads(stats_path.read_text(encoding="utf-8"))
+        return run_dir, stats_path, payload, logs
 
-    completed = subprocess.run(
-        cmd,
-        cwd=str(ROOT_DIR),
-        capture_output=True,
-        text=True,
-    )
-    logs = (
-        "[stdout]\n"
-        f"{completed.stdout}\n\n"
-        "[stderr]\n"
-        f"{completed.stderr}"
-    ).strip()
-
-    if completed.returncode != 0:
-        raise gr.Error(f"Command failed with code {completed.returncode}.\n\n{logs[-8000:]}")
-
-    run_dir = _select_run_dir(run_root, before_names)
-    stats_path = run_dir / "stats.json"
-    if not stats_path.exists():
-        raise gr.Error(f"Missing stats.json at {stats_path}")
-
-    payload = json.loads(stats_path.read_text(encoding="utf-8"))
-    artifacts = payload.get("artifacts", {})
-
+    command_log: list[list[str]] = []
     if backend == "torch":
+        run_root = ROOT_DIR / "runs" / "gradio_ui" / backend
+        cmd = [sys.executable, str(SMOKE_TORCH_SCRIPT), *_build_common_args(run_root)]
+        command_log.append(cmd)
+        run_dir, stats_path, payload, logs = _run_and_collect(cmd, run_root)
+        artifacts = payload.get("artifacts", {})
         edited_audio = artifacts.get("edited_wav")
         reference_audio = None
-    else:
+        payload_text = json.dumps(payload, indent=2, sort_keys=True)
+        summary = _summary_for_payload(backend, run_dir, payload, cmd)
+        return edited_audio, reference_audio, payload_text, str(stats_path), summary, logs[-16000:]
+
+    mlx_run_root = ROOT_DIR / "runs" / "gradio_ui" / backend
+    mlx_impl = "patched" if backend == "mlx_patched" else "native"
+
+    if comparison_mode == "integrated":
+        mlx_cmd = [
+            sys.executable,
+            str(SMOKE_MLX_SCRIPT),
+            "--mlx-dtype",
+            mlx_dtype,
+            "--mlx-codec",
+            mlx_codec,
+            "--mlx-impl",
+            mlx_impl,
+            *_build_common_args(mlx_run_root),
+        ]
+        command_log.append(mlx_cmd)
+        run_dir, stats_path, payload, logs = _run_and_collect(mlx_cmd, mlx_run_root)
+        artifacts = payload.get("artifacts", {})
         edited_audio = artifacts.get("mlx_edited_wav")
         reference_audio = artifacts.get("torch_edited_wav")
+        payload["comparison_mode"] = "integrated"
+        stats_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        payload_text = json.dumps(payload, indent=2, sort_keys=True)
+        summary = _summary_for_payload(backend, run_dir, payload, mlx_cmd)
+        return edited_audio, reference_audio, payload_text, str(stats_path), summary, logs[-16000:]
 
-    summary = _summary_for_payload(backend, run_dir, payload, cmd)
-    return edited_audio, reference_audio, payload, str(stats_path), summary, logs[-16000:]
+    # Sequential mode: run reference torch and MLX separately to reduce MPS memory pressure.
+    ref_run_root = ROOT_DIR / "runs" / "gradio_ui" / "reference_torch"
+    torch_cmd = [sys.executable, str(SMOKE_TORCH_SCRIPT), *_build_common_args(ref_run_root)]
+    command_log.append(torch_cmd)
+    torch_run_dir, torch_stats_path, torch_payload, torch_logs = _run_and_collect(torch_cmd, ref_run_root)
+
+    mlx_cmd = [
+        sys.executable,
+        str(SMOKE_MLX_SCRIPT),
+        "--mlx-dtype",
+        mlx_dtype,
+        "--mlx-codec",
+        mlx_codec,
+        "--mlx-impl",
+        mlx_impl,
+        "--mlx-only",
+        *_build_common_args(mlx_run_root),
+    ]
+    command_log.append(mlx_cmd)
+    mlx_run_dir, mlx_stats_path, mlx_payload, mlx_logs = _run_and_collect(mlx_cmd, mlx_run_root)
+
+    mlx_artifacts = mlx_payload.get("artifacts", {})
+    torch_artifacts = torch_payload.get("artifacts", {})
+    edited_audio = mlx_artifacts.get("mlx_edited_wav") or mlx_artifacts.get("edited_wav")
+    reference_audio = torch_artifacts.get("edited_wav")
+
+    merged_payload = dict(mlx_payload)
+    merged_payload["comparison_mode"] = "sequential"
+    merged_payload["reference_torch"] = {
+        "run_dir": str(torch_run_dir),
+        "stats_path": str(torch_stats_path),
+        "elapsed_seconds": torch_payload.get("elapsed_seconds"),
+        "artifacts": torch_artifacts,
+        "edited_audio": torch_payload.get("edited_audio"),
+    }
+    merged_payload.setdefault("artifacts", {})
+    merged_payload["artifacts"]["torch_reference_wav"] = reference_audio
+    mlx_stats_path.write_text(json.dumps(merged_payload, indent=2, sort_keys=True), encoding="utf-8")
+
+    logs = (
+        "[torch reference]\n"
+        f"{torch_logs}\n\n"
+        "[mlx run]\n"
+        f"{mlx_logs}"
+    )
+    payload_text = json.dumps(merged_payload, indent=2, sort_keys=True)
+    summary = _summary_for_payload(backend, mlx_run_dir, merged_payload, command_log)
+    return edited_audio, reference_audio, payload_text, str(mlx_stats_path), summary, logs[-16000:]
 
 
 def build_demo() -> gr.Blocks:
@@ -248,6 +365,16 @@ def build_demo() -> gr.Blocks:
                 label="MLX Dtype",
                 choices=["float32", "bfloat16", "float16"],
                 value="float32",
+            )
+            mlx_codec = gr.Dropdown(
+                label="MLX Codec",
+                choices=MLX_CODEC_CHOICES,
+                value="torch",
+            )
+            comparison_mode = gr.Dropdown(
+                label="Comparison Mode",
+                choices=COMPARISON_MODES,
+                value="sequential",
             )
 
         input_audio = gr.Audio(
@@ -293,8 +420,8 @@ def build_demo() -> gr.Blocks:
             edited_audio = gr.Audio(label="Edited Audio (selected backend)", type="filepath")
             reference_audio = gr.Audio(label="Reference Torch Audio (for MLX runs)", type="filepath")
 
-        stats_json = gr.JSON(label="Stats")
-        stats_file = gr.File(label="stats.json")
+        stats_json = gr.Code(label="Stats (JSON)", language="json")
+        stats_file = gr.Textbox(label="Stats Path")
         summary = gr.Markdown()
         logs = gr.Textbox(label="Command Logs", lines=18, max_lines=24)
 
@@ -318,6 +445,8 @@ def build_demo() -> gr.Blocks:
                 max_token_length,
                 seed,
                 mlx_dtype,
+                mlx_codec,
+                comparison_mode,
                 disable_auto_trim,
                 allow_non_finite,
                 clamp_output,
@@ -333,6 +462,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--server-name", default="127.0.0.1")
     parser.add_argument("--server-port", type=int, default=7860)
     parser.add_argument("--inbrowser", action="store_true")
+    parser.add_argument("--share", action="store_true")
     return parser.parse_args()
 
 
@@ -343,6 +473,7 @@ def main() -> int:
         server_name=args.server_name,
         server_port=int(args.server_port),
         inbrowser=bool(args.inbrowser),
+        share=bool(args.share),
         show_error=True,
     )
     return 0

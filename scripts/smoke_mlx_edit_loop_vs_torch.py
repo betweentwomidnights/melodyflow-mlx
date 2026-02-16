@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import mlx.core as mx
 import numpy as np
@@ -35,6 +35,7 @@ from audiocraft.modules.conditioners import ClassifierFreeGuidanceDropout  # noq
 from audiocraft.utils.renoise import noise_regularization  # noqa: E402
 from audiocraft.utils.utils import vae_sample  # noqa: E402
 from smoke_mlx_flow_step_from_fixture import build_mlx_flow_from_state  # noqa: E402
+from melodyflow_mlx_codec import build_mlx_melodyflow_codec  # noqa: E402
 from variations import VARIATIONS  # noqa: E402
 
 DEFAULT_VARIATION = "cinematic_epic"
@@ -75,6 +76,26 @@ def parse_args() -> argparse.Namespace:
         default="patched",
         choices=["patched", "native"],
         help="MLX integration path. 'patched' is parity-first and recommended; 'native' is experimental.",
+    )
+    parser.add_argument(
+        "--mlx-codec",
+        default="torch",
+        choices=["native", "torch"],
+        help="Codec path for MLX run. 'torch' is stable; 'native' is experimental and can be sensitive.",
+    )
+    parser.add_argument(
+        "--mlx-native-prompt-mode",
+        default="mean",
+        choices=["stochastic", "mean"],
+        help=(
+            "Prompt handling for --mlx-codec native: 'stochastic' passes [B,256,T] mean/scale tokens, "
+            "'mean' uses deterministic mean-only latent [B,128,T] for stability."
+        ),
+    )
+    parser.add_argument(
+        "--mlx-only",
+        action="store_true",
+        help="Run only the MLX path (skip baseline torch run and parity).",
     )
     parser.add_argument("--out", default="runs/mlx_edit_loop_vs_torch")
     return parser.parse_args()
@@ -168,9 +189,9 @@ def build_input_audio(
 
 
 def find_max_duration(
-    model: MelodyFlow,
     waveform: torch.Tensor,
     *,
+    encode_audio_fn: Callable[[torch.Tensor], torch.Tensor],
     sr: int = 32000,
     max_token_length: int = 750,
 ) -> tuple[float, torch.Tensor]:
@@ -178,7 +199,7 @@ def find_max_duration(
     max_seconds = waveform.shape[-1] / sr
 
     if max_seconds <= min_seconds:
-        tokens = model.encode_audio(waveform.to(model.device))
+        tokens = encode_audio_fn(waveform)
         return max_seconds, tokens
 
     best_duration = min_seconds
@@ -188,7 +209,7 @@ def find_max_duration(
         samples = max(1, int(mid_seconds * sr))
         test_waveform = waveform[..., :samples]
         try:
-            tokens = model.encode_audio(test_waveform.to(model.device))
+            tokens = encode_audio_fn(test_waveform)
             token_length = int(tokens.shape[-1])
             if token_length <= max_token_length:
                 best_duration = mid_seconds
@@ -201,7 +222,7 @@ def find_max_duration(
 
     if best_tokens is None:
         fallback_samples = max(1, int(min_seconds * sr))
-        best_tokens = model.encode_audio(waveform[..., :fallback_samples].to(model.device))
+        best_tokens = encode_audio_fn(waveform[..., :fallback_samples])
         best_duration = min_seconds
 
     if int(best_tokens.shape[-1]) > max_token_length:
@@ -209,6 +230,63 @@ def find_max_duration(
             f"Prompt token length {int(best_tokens.shape[-1])} exceeds max_token_length={max_token_length}"
         )
     return best_duration, best_tokens
+
+
+def encode_audio_with_torch_codec(model: MelodyFlow, waveform: torch.Tensor) -> torch.Tensor:
+    return model.encode_audio(waveform.to(model.device))
+
+
+def encode_audio_with_mlx_codec(
+    *,
+    mlx_codec: Any,
+    waveform: torch.Tensor,
+    mlx_dtype: Any,
+    out_device: torch.device,
+) -> torch.Tensor:
+    wave_np = waveform.detach().cpu().float().numpy()
+    wave_mx = mx.array(wave_np).astype(mlx_dtype)
+    codes, _ = mlx_codec.encode(wave_mx)
+    mx.eval(codes)
+    latent = np.asarray(mx.squeeze(codes, axis=1), dtype=np.float32)
+    return torch.from_numpy(latent).to(device=out_device)
+
+
+def generate_audio_with_mlx_codec(
+    *,
+    model: MelodyFlow,
+    mlx_codec: Any,
+    gen_tokens: torch.Tensor,
+    mlx_dtype: Any,
+) -> torch.Tensor:
+    assert gen_tokens.dim() == 3
+    with torch.no_grad():
+        if model.lm.latent_mean.shape[1] != gen_tokens.shape[1]:
+            mean, scale = gen_tokens.chunk(2, dim=1)
+            latent = vae_sample(mean, scale)
+        else:
+            latent = gen_tokens * (model.lm.latent_std + 1e-5) + model.lm.latent_mean
+    latent_np = latent.detach().cpu().float().numpy()
+    latent_mx = mx.array(latent_np).astype(mlx_dtype)
+    audio_mx = mlx_codec.decode(latent_mx, None)
+    mx.eval(audio_mx)
+    audio_np = np.asarray(audio_mx, dtype=np.float32)
+    # Keep decoded audio on CPU to avoid unnecessary MPS allocations at the end of runs.
+    return torch.from_numpy(audio_np)
+
+
+def prompt_tokens_to_mean_latent(
+    *,
+    prompt_tokens: torch.Tensor,
+    lm: torch.nn.Module,
+) -> torch.Tensor:
+    # For [B, 256, T] prompt tokens (mean/scale), use deterministic mean-only latent
+    # and normalize exactly like FlowModel.generate expects for [B, 128, T] prompts.
+    if prompt_tokens.dim() != 3:
+        raise ValueError(f"Expected prompt tokens [B, C, T], got shape={tuple(prompt_tokens.shape)}")
+    if int(prompt_tokens.shape[1]) == int(lm.latent_mean.shape[1]):
+        return prompt_tokens
+    mean, _ = prompt_tokens.chunk(2, dim=1)
+    return (mean - lm.latent_mean) / (lm.latent_std + 1e-5)
 
 
 def resolve_edit_params(
@@ -453,6 +531,7 @@ def run_edit_loop(
     backend: str,
     progress: bool,
     mlx_model: Any | None = None,
+    decode_audio_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     lm = model.lm
     telemetry = ForwardTelemetry(base_batch=int(prompt_tokens.shape[0]), cfg_coef=float(lm.cfg_coef))
@@ -490,7 +569,10 @@ def run_edit_loop(
         forward_elapsed = time.perf_counter() - t_fwd
 
     t_dec = time.perf_counter()
-    final_audio = model.generate_audio(final_tokens)
+    if decode_audio_fn is None:
+        final_audio = model.generate_audio(final_tokens)
+    else:
+        final_audio = decode_audio_fn(final_tokens)
     decode_elapsed = time.perf_counter() - t_dec
 
     return {
@@ -731,6 +813,7 @@ def run_edit_loop_native(
     edit_attributes: list[Any],
     progress: bool,
     mlx_model: Any,
+    decode_audio_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     lm = model.lm
     telemetry = ForwardTelemetry(base_batch=int(prompt_tokens.shape[0]), cfg_coef=float(lm.cfg_coef))
@@ -786,7 +869,10 @@ def run_edit_loop_native(
     forward_elapsed = time.perf_counter() - t_fwd
 
     t_dec = time.perf_counter()
-    final_audio = model.generate_audio(final_tokens)
+    if decode_audio_fn is None:
+        final_audio = model.generate_audio(final_tokens)
+    else:
+        final_audio = decode_audio_fn(final_tokens)
     decode_elapsed = time.perf_counter() - t_dec
 
     return {
@@ -821,37 +907,141 @@ def main() -> int:
 
     device = select_device(args.device)
     print(f"[info] loading model={args.model} device={device}")
+    if args.mlx_codec == "native":
+        print(
+            "[warn] MLX codec encode path is experimental. "
+            f"Prompt mode for native codec: {args.mlx_native_prompt_mode}"
+        )
     model = MelodyFlow.get_pretrained(args.model, device=device)
     lm = model.lm
 
+    print(f"[info] building MLX flow from loaded torch state dtype={args.mlx_dtype}")
+    cfg = OmegaConf.create(
+        {
+            "transformer_lm": {
+                "num_heads": int(lm.transformer.layers[0].self_attn.num_heads),
+                "skip_connections": bool(lm.transformer.skip_connections),
+            }
+        }
+    )
+    mlx_dtype = getattr(mx, args.mlx_dtype)
+    mlx_flow = build_mlx_flow_from_state(lm.state_dict(), cfg, dtype=mlx_dtype)
+
+    mlx_codec = None
+    mlx_codec_build_elapsed = 0.0
+    if args.mlx_codec == "native":
+        print("[info] building MLX MelodyFlow codec from loaded torch compression model")
+        t_mlx_codec = time.perf_counter()
+        mlx_codec = build_mlx_melodyflow_codec(model.compression_model, dtype=mlx_dtype)
+        mlx_codec_build_elapsed = time.perf_counter() - t_mlx_codec
+
     input_audio, input_source = build_input_audio(args, model.sample_rate, model.audio_channels)
-    if args.disable_auto_trim:
-        prompt_tokens = model.encode_audio(input_audio.to(model.device))
-        duration_seconds = input_audio.shape[-1] / float(model.sample_rate)
-        auto_trim = {
-            "enabled": False,
-            "selected_duration_seconds": float(duration_seconds),
-            "max_token_length": int(args.max_token_length),
-            "prompt_token_length": int(prompt_tokens.shape[-1]),
-        }
-    else:
-        duration_seconds, prompt_tokens = find_max_duration(
-            model,
+    max_token_length = int(args.max_token_length)
+    sample_rate_f = float(model.sample_rate)
+    selected_duration_seconds = input_audio.shape[-1] / sample_rate_f
+    selected_samples = max(1, int(selected_duration_seconds * sample_rate_f))
+    torch_selected_duration_seconds: float | None = None
+    mlx_selected_duration_seconds: float | None = None
+
+    if not args.disable_auto_trim:
+        torch_selected_duration_seconds, _ = find_max_duration(
             input_audio,
+            encode_audio_fn=lambda w: encode_audio_with_torch_codec(model, w),
             sr=model.sample_rate,
-            max_token_length=int(args.max_token_length),
+            max_token_length=max_token_length,
         )
-        auto_trim = {
-            "enabled": True,
-            "selected_duration_seconds": float(duration_seconds),
-            "max_token_length": int(args.max_token_length),
-            "prompt_token_length": int(prompt_tokens.shape[-1]),
-        }
+        selected_duration_seconds = float(torch_selected_duration_seconds)
+        selected_samples = max(1, int(selected_duration_seconds * sample_rate_f))
+
+    selected_audio = input_audio[..., :selected_samples]
+    torch_prompt_encode_elapsed = 0.0
+    mlx_prompt_encode_elapsed: float | None = None
+
+    t_torch_prompt = time.perf_counter()
+    torch_prompt_tokens = encode_audio_with_torch_codec(model, selected_audio)
+    torch_prompt_encode_elapsed += time.perf_counter() - t_torch_prompt
+
+    if args.mlx_codec == "native":
+        if mlx_codec is None:
+            raise RuntimeError("mlx_codec was not initialized for --mlx-codec native")
+        mlx_prompt_encode_elapsed = 0.0
+
+        t_mlx_prompt = time.perf_counter()
+        mlx_prompt_tokens = encode_audio_with_mlx_codec(
+            mlx_codec=mlx_codec,
+            waveform=selected_audio,
+            mlx_dtype=mlx_dtype,
+            out_device=model.device,
+        )
+        mlx_prompt_encode_elapsed += time.perf_counter() - t_mlx_prompt
+
+        if not args.disable_auto_trim and int(mlx_prompt_tokens.shape[-1]) > max_token_length:
+            print("[warn] MLX prompt token length exceeded max; recomputing trim using MLX codec")
+            mlx_selected_duration_seconds, _ = find_max_duration(
+                input_audio,
+                encode_audio_fn=lambda w: encode_audio_with_mlx_codec(
+                    mlx_codec=mlx_codec,
+                    waveform=w,
+                    mlx_dtype=mlx_dtype,
+                    out_device=model.device,
+                ),
+                sr=model.sample_rate,
+                max_token_length=max_token_length,
+            )
+            selected_duration_seconds = float(mlx_selected_duration_seconds)
+            selected_samples = max(1, int(selected_duration_seconds * sample_rate_f))
+            selected_audio = input_audio[..., :selected_samples]
+
+            t_torch_prompt = time.perf_counter()
+            torch_prompt_tokens = encode_audio_with_torch_codec(model, selected_audio)
+            torch_prompt_encode_elapsed += time.perf_counter() - t_torch_prompt
+
+            t_mlx_prompt = time.perf_counter()
+            mlx_prompt_tokens = encode_audio_with_mlx_codec(
+                mlx_codec=mlx_codec,
+                waveform=selected_audio,
+                mlx_dtype=mlx_dtype,
+                out_device=model.device,
+            )
+            mlx_prompt_encode_elapsed += time.perf_counter() - t_mlx_prompt
+    else:
+        mlx_prompt_tokens = torch_prompt_tokens.clone()
+
+    if args.mlx_codec == "native":
+        if args.mlx_native_prompt_mode == "mean":
+            mlx_prompt_tokens_for_flow = prompt_tokens_to_mean_latent(prompt_tokens=mlx_prompt_tokens, lm=lm)
+        else:
+            mlx_prompt_tokens_for_flow = mlx_prompt_tokens
+    else:
+        mlx_prompt_tokens_for_flow = mlx_prompt_tokens
+
+    if int(torch_prompt_tokens.shape[-1]) > max_token_length:
+        raise RuntimeError(
+            f"Torch prompt token length {int(torch_prompt_tokens.shape[-1])} exceeds max_token_length={max_token_length}"
+        )
+    if int(mlx_prompt_tokens.shape[-1]) > max_token_length:
+        raise RuntimeError(
+            f"MLX prompt token length {int(mlx_prompt_tokens.shape[-1])} exceeds max_token_length={max_token_length}"
+        )
+
+    auto_trim = {
+        "enabled": not args.disable_auto_trim,
+        "selected_duration_seconds": float(selected_duration_seconds),
+        "max_token_length": max_token_length,
+        "prompt_token_length": int(torch_prompt_tokens.shape[-1]),
+        "torch_prompt_token_length": int(torch_prompt_tokens.shape[-1]),
+        "mlx_prompt_token_length": int(mlx_prompt_tokens.shape[-1]),
+        "mlx_flow_prompt_channels": int(mlx_prompt_tokens_for_flow.shape[1]),
+    }
+    if torch_selected_duration_seconds is not None:
+        auto_trim["torch_selected_duration_seconds"] = float(torch_selected_duration_seconds)
+    if mlx_selected_duration_seconds is not None:
+        auto_trim["mlx_selected_duration_seconds"] = float(mlx_selected_duration_seconds)
 
     model.set_generation_params(
         solver=args.solver,
         steps=int(steps),
-        duration=float(duration_seconds),
+        duration=float(selected_duration_seconds),
     )
     model.set_editing_params(
         solver=args.solver,
@@ -866,29 +1056,36 @@ def main() -> int:
     source_attributes, _ = model._prepare_tokens_and_attributes([args.src_prompt], None)
     edit_attributes, _ = model._prepare_tokens_and_attributes([prompt_text], None)
 
-    print(f"[info] building MLX flow from loaded torch state dtype={args.mlx_dtype}")
-    cfg = OmegaConf.create(
-        {
-            "transformer_lm": {
-                "num_heads": int(lm.transformer.layers[0].self_attn.num_heads),
-                "skip_connections": bool(lm.transformer.skip_connections),
-            }
-        }
-    )
-    mlx_dtype = getattr(mx, args.mlx_dtype)
-    mlx_flow = build_mlx_flow_from_state(lm.state_dict(), cfg, dtype=mlx_dtype)
+    mlx_decode_audio_fn: Callable[[torch.Tensor], torch.Tensor] | None = None
+    if args.mlx_codec == "native":
+        if mlx_codec is None:
+            raise RuntimeError("mlx_codec was not initialized for --mlx-codec native")
 
-    print("[info] running baseline torch edit loop")
-    torch.manual_seed(args.seed)
-    torch_result = run_edit_loop(
-        model,
-        prompt_tokens=prompt_tokens.clone(),
-        source_attributes=source_attributes,
-        edit_attributes=edit_attributes,
-        backend="torch",
-        progress=not args.no_progress,
-        mlx_model=None,
-    )
+        def _decode_with_mlx_codec(tokens: torch.Tensor) -> torch.Tensor:
+            return generate_audio_with_mlx_codec(
+                model=model,
+                mlx_codec=mlx_codec,
+                gen_tokens=tokens,
+                mlx_dtype=mlx_dtype,
+            )
+
+        mlx_decode_audio_fn = _decode_with_mlx_codec
+
+    torch_result: dict[str, Any] | None = None
+    if args.mlx_only:
+        print("[info] skipping baseline torch edit loop (--mlx-only)")
+    else:
+        print("[info] running baseline torch edit loop")
+        torch.manual_seed(args.seed)
+        torch_result = run_edit_loop(
+            model,
+            prompt_tokens=torch_prompt_tokens.clone(),
+            source_attributes=source_attributes,
+            edit_attributes=edit_attributes,
+            backend="torch",
+            progress=not args.no_progress,
+            mlx_model=None,
+        )
 
     print(f"[info] running MLX edit loop impl={args.mlx_impl}")
     torch.manual_seed(args.seed)
@@ -896,58 +1093,84 @@ def main() -> int:
     if args.mlx_impl == "patched":
         mlx_result = run_edit_loop(
             model,
-            prompt_tokens=prompt_tokens.clone(),
+            prompt_tokens=mlx_prompt_tokens_for_flow.clone(),
             source_attributes=source_attributes,
             edit_attributes=edit_attributes,
             backend="mlx",
             progress=not args.no_progress,
             mlx_model=mlx_flow,
+            decode_audio_fn=mlx_decode_audio_fn,
         )
     else:
         mlx_result = run_edit_loop_native(
             model,
-            prompt_tokens=prompt_tokens.clone(),
+            prompt_tokens=mlx_prompt_tokens_for_flow.clone(),
             source_attributes=source_attributes,
             edit_attributes=edit_attributes,
             progress=not args.no_progress,
             mlx_model=mlx_flow,
+            decode_audio_fn=mlx_decode_audio_fn,
         )
 
-    torch_tokens = torch_result["final_tokens"]
     mlx_tokens = mlx_result["final_tokens"]
-    torch_audio = torch_result["final_audio"]
     mlx_audio = mlx_result["final_audio"]
+    torch_tokens = torch_result["final_tokens"] if torch_result is not None else None
+    torch_audio = torch_result["final_audio"] if torch_result is not None else None
 
     if not args.allow_non_finite:
-        ensure_finite("torch_tokens", torch_tokens)
+        if torch_tokens is not None:
+            ensure_finite("torch_tokens", torch_tokens)
         ensure_finite("mlx_tokens", mlx_tokens)
-        ensure_finite("torch_audio", torch_audio)
+        if torch_audio is not None:
+            ensure_finite("torch_audio", torch_audio)
         ensure_finite("mlx_audio", mlx_audio)
 
-    input_save = input_audio[0].detach().cpu()
-    torch_audio_save = torch_audio[0].detach().cpu()
+    input_save = selected_audio[0].detach().cpu()
+    torch_audio_save = torch_audio[0].detach().cpu() if torch_audio is not None else None
     mlx_audio_save = mlx_audio[0].detach().cpu()
     if args.clamp_output:
-        torch_audio_save = torch_audio_save.clamp(-1.0, 1.0)
+        if torch_audio_save is not None:
+            torch_audio_save = torch_audio_save.clamp(-1.0, 1.0)
         mlx_audio_save = mlx_audio_save.clamp(-1.0, 1.0)
 
     torchaudio.save(str(run_dir / "input.wav"), input_save, sample_rate=model.sample_rate)
-    torchaudio.save(str(run_dir / "torch_edited.wav"), torch_audio_save, sample_rate=model.sample_rate)
+    if torch_audio_save is not None:
+        torchaudio.save(str(run_dir / "torch_edited.wav"), torch_audio_save, sample_rate=model.sample_rate)
     torchaudio.save(str(run_dir / "mlx_edited.wav"), mlx_audio_save, sample_rate=model.sample_rate)
 
-    np.savez_compressed(
-        run_dir / "tokens.npz",
-        prompt_tokens=to_numpy(prompt_tokens),
-        torch_final_tokens=to_numpy(torch_tokens),
-        mlx_final_tokens=to_numpy(mlx_tokens),
-        torch_final_audio=to_numpy(torch_audio),
-        mlx_final_audio=to_numpy(mlx_audio),
-    )
+    npz_payload = {
+        "prompt_tokens": to_numpy(torch_prompt_tokens),
+        "torch_prompt_tokens": to_numpy(torch_prompt_tokens),
+        "mlx_prompt_tokens": to_numpy(mlx_prompt_tokens),
+        "mlx_prompt_tokens_for_flow": to_numpy(mlx_prompt_tokens_for_flow),
+        "mlx_final_tokens": to_numpy(mlx_tokens),
+        "mlx_final_audio": to_numpy(mlx_audio),
+    }
+    if torch_tokens is not None:
+        npz_payload["torch_final_tokens"] = to_numpy(torch_tokens)
+    if torch_audio is not None:
+        npz_payload["torch_final_audio"] = to_numpy(torch_audio)
+    np.savez_compressed(run_dir / "tokens.npz", **npz_payload)
 
-    torch_tokens_np = to_numpy(torch_tokens)
+    torch_prompt_tokens_np = to_numpy(torch_prompt_tokens)
+    mlx_prompt_tokens_np = to_numpy(mlx_prompt_tokens)
     mlx_tokens_np = to_numpy(mlx_tokens)
-    torch_audio_np = to_numpy(torch_audio)
     mlx_audio_np = to_numpy(mlx_audio)
+    torch_tokens_np = to_numpy(torch_tokens) if torch_tokens is not None else None
+    torch_audio_np = to_numpy(torch_audio) if torch_audio is not None else None
+
+    parity_payload = {
+        "prompt_tokens": compare_arrays(torch_prompt_tokens_np, mlx_prompt_tokens_np),
+    }
+    if torch_tokens_np is not None:
+        parity_payload["final_tokens"] = compare_arrays(torch_tokens_np, mlx_tokens_np)
+    if torch_audio_np is not None:
+        parity_payload["final_audio"] = compare_arrays(torch_audio_np, mlx_audio_np)
+    if torch_result is not None:
+        parity_payload["intermediate_tokens"] = compare_arrays(
+            to_numpy(torch_result["intermediate_tokens"]),
+            to_numpy(mlx_result["intermediate_tokens"]),
+        )
 
     payload = {
         "model": args.model,
@@ -972,34 +1195,44 @@ def main() -> int:
         "mlx": {
             "dtype": args.mlx_dtype,
             "impl": args.mlx_impl,
+            "codec": args.mlx_codec,
+            "native_prompt_mode": args.mlx_native_prompt_mode if args.mlx_codec == "native" else None,
+            "mlx_only": bool(args.mlx_only),
+            "codec_timing": {
+                "build_elapsed_seconds": float(mlx_codec_build_elapsed),
+                "torch_prompt_encode_elapsed_seconds": float(torch_prompt_encode_elapsed),
+                "mlx_prompt_encode_elapsed_seconds": (
+                    float(mlx_prompt_encode_elapsed) if mlx_prompt_encode_elapsed is not None else None
+                ),
+            },
         },
-        "torch_stats": {
-            "prompt_tokens": tensor_stats(prompt_tokens),
-            "intermediate_tokens": tensor_stats(torch_result["intermediate_tokens"]),
-            "final_tokens": tensor_stats(torch_tokens),
-            "final_audio": tensor_stats(torch_audio),
-            "timing": torch_result["timing"],
-            "trajectory": torch_result["trajectory"],
-        },
+        "torch_stats": (
+            {
+                "prompt_tokens": tensor_stats(torch_prompt_tokens),
+                "intermediate_tokens": tensor_stats(torch_result["intermediate_tokens"]),
+                "final_tokens": tensor_stats(torch_tokens),
+                "final_audio": tensor_stats(torch_audio),
+                "timing": torch_result["timing"],
+                "trajectory": torch_result["trajectory"],
+            }
+            if torch_result is not None and torch_tokens is not None and torch_audio is not None
+            else None
+        ),
         "mlx_stats": {
-            "prompt_tokens": tensor_stats(prompt_tokens),
+            "prompt_tokens_encoded": tensor_stats(mlx_prompt_tokens),
+            "prompt_tokens_for_flow": tensor_stats(mlx_prompt_tokens_for_flow),
             "intermediate_tokens": tensor_stats(mlx_result["intermediate_tokens"]),
             "final_tokens": tensor_stats(mlx_tokens),
             "final_audio": tensor_stats(mlx_audio),
             "timing": mlx_result["timing"],
             "trajectory": mlx_result["trajectory"],
         },
-        "parity": {
-            "final_tokens": compare_arrays(torch_tokens_np, mlx_tokens_np),
-            "final_audio": compare_arrays(torch_audio_np, mlx_audio_np),
-            "intermediate_tokens": compare_arrays(
-                to_numpy(torch_result["intermediate_tokens"]),
-                to_numpy(mlx_result["intermediate_tokens"]),
-            ),
-        },
+        "parity": parity_payload if torch_result is not None else None,
         "artifacts": {
             "input_wav": str((run_dir / "input.wav").resolve()),
-            "torch_edited_wav": str((run_dir / "torch_edited.wav").resolve()),
+            "torch_edited_wav": (
+                str((run_dir / "torch_edited.wav").resolve()) if torch_audio_save is not None else None
+            ),
             "mlx_edited_wav": str((run_dir / "mlx_edited.wav").resolve()),
             "tokens_npz": str((run_dir / "tokens.npz").resolve()),
         },
@@ -1009,17 +1242,26 @@ def main() -> int:
         json.dump(payload, f, indent=2, sort_keys=True)
 
     print(f"[ok] wrote {run_dir / 'stats.json'}")
-    print(
-        "[result] token mae={tok_mae:.6g} max={tok_max:.6g} | audio mae={aud_mae:.6g} max={aud_max:.6g} | "
-        "torch total={torch_total:.3f}s mlx total={mlx_total:.3f}s".format(
-            tok_mae=payload["parity"]["final_tokens"]["mae"],
-            tok_max=payload["parity"]["final_tokens"]["max_abs_diff"],
-            aud_mae=payload["parity"]["final_audio"]["mae"],
-            aud_max=payload["parity"]["final_audio"]["max_abs_diff"],
-            torch_total=payload["torch_stats"]["timing"]["total_elapsed_seconds"],
-            mlx_total=payload["mlx_stats"]["timing"]["total_elapsed_seconds"],
+    if payload["parity"] is not None and payload["torch_stats"] is not None:
+        print(
+            "[result] token mae={tok_mae:.6g} max={tok_max:.6g} | audio mae={aud_mae:.6g} max={aud_max:.6g} | "
+            "torch total={torch_total:.3f}s mlx total={mlx_total:.3f}s".format(
+                tok_mae=payload["parity"]["final_tokens"]["mae"],
+                tok_max=payload["parity"]["final_tokens"]["max_abs_diff"],
+                aud_mae=payload["parity"]["final_audio"]["mae"],
+                aud_max=payload["parity"]["final_audio"]["max_abs_diff"],
+                torch_total=payload["torch_stats"]["timing"]["total_elapsed_seconds"],
+                mlx_total=payload["mlx_stats"]["timing"]["total_elapsed_seconds"],
+            )
         )
-    )
+    else:
+        print(
+            "[result] mlx-only total={mlx_total:.3f}s peak={peak:.6g} rms={rms:.6g}".format(
+                mlx_total=payload["mlx_stats"]["timing"]["total_elapsed_seconds"],
+                peak=payload["mlx_stats"]["final_audio"]["peak_abs"],
+                rms=payload["mlx_stats"]["final_audio"]["rms"],
+            )
+        )
     return 0
 
 
