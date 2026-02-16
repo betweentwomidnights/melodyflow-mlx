@@ -1,0 +1,9 @@
+# Baseline MelodyFlow runtime from known-working local MPS backend.
+-r melodyflow/requirements.txt
+
+# MLX runtime needed for upcoming MLX port work and smoke scripts.
+mlx>=0.25.0
+safetensors>=0.4.0
+
+# UI harness for backend A/B ear tests.
+gradio==5.17.0
